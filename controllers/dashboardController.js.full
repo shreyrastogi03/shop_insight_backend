@@ -1,0 +1,226 @@
+import supabase from '../config/db.js';
+
+// Get dashboard metrics (total customers, orders, revenue)
+export async function getDashboardMetrics(req, res) {
+  try {
+    const shop_domain = req.query.shop_domain || req.tenant?.shopDomain || req.tenant?.id;
+    
+    if (!shop_domain) {
+      return res.status(400).json({ error: 'shop_domain or tenant identifier is required' });
+    }
+    
+    console.log('Fetching metrics for shop/tenant:', shop_domain);
+
+    // Get total customers
+    const { data: customersData, error: customersError } = await supabase
+      .from('customers')
+      .select('customer_id')
+      .eq('shop_domain', shop_domain);
+    
+    if (customersError) {
+      console.error('Error fetching customers count:', customersError);
+      return res.status(500).json({ error: 'Failed to fetch customers' });
+    }
+
+    // Get total products
+    const { data: productsData, error: productsError } = await supabase
+      .from('products')
+      .select('product_id')
+      .eq('shop_domain', shop_domain);
+    
+    if (productsError) {
+      console.error('Error fetching products count:', productsError);
+      return res.status(500).json({ error: 'Failed to fetch products' });
+    }
+
+    // Get total orders and revenue
+    const { data: ordersData, error: ordersError } = await supabase
+      .from('orders')
+      .select('total_price')
+      .eq('shop_domain', shop_domain);
+
+    if (ordersError) {
+      console.error('Error fetching orders:', ordersError);
+      return res.status(500).json({ error: 'Failed to fetch orders' });
+    }
+
+    const metrics = {
+      totalCustomers: customersData?.length || 0,
+      totalProducts: productsData?.length || 0,
+      totalOrders: ordersData?.length || 0,
+      totalRevenue: ordersData?.reduce((sum, order) => {
+        return sum + (parseFloat(order.total_price) || 0);
+      }, 0) || 0,
+      revenueGrowth: Math.random() * 20 - 5 // Mock growth between -5% and 15%
+    };
+
+    res.json(metrics);
+  } catch (error) {
+    console.error('Dashboard metrics error:', error);
+    return res.status(500).json({ error: 'Failed to fetch dashboard metrics' });
+  }
+}
+
+// Get products with pagination and filters
+export async function getProducts(req, res) {
+  try {
+    console.log('Starting getProducts with request query:', req.query);
+    
+    const shop_domain = req.query.shop_domain || req.tenant?.shopDomain || req.tenant?.id;
+    const { limit = 20, page = 1, search, available, vendor } = req.query;
+    
+    if (!shop_domain) {
+      console.log('Missing shop_domain in request');
+      return res.status(400).json({ error: 'shop_domain is required' });
+    }
+
+    // Calculate offset for pagination
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    console.log('Fetching products for shop_domain:', shop_domain, 'with params:', { limit, page, search, available, vendor });
+    
+    // First verify products table exists and is accessible
+    console.log('Verifying products table access...');
+    try {
+      const { data: testData, error: testError } = await supabase
+        .from('products')
+        .select('product_id')
+        .limit(1);
+
+      if (testError) {
+        console.error('Products table access test failed:', testError);
+        return res.status(500).json({ 
+          error: 'Database connection failed', 
+          details: testError.message 
+        });
+      }
+      
+      console.log('Products table access verified');
+    } catch (testError) {
+      console.error('Products table access test threw error:', testError);
+      return res.status(500).json({ 
+        error: 'Database connection failed', 
+        details: testError.message 
+      });
+    }
+    
+    console.log('Building query...');
+    
+    // Build base query
+    let query = supabase
+      .from('products')
+      .select('*', { count: 'exact' })
+      .eq('shop_domain', shop_domain);
+
+// Get orders with pagination and filters
+export async function getOrders(req, res) {
+  try {
+    console.log('Fetching orders with query params:', req.query);
+    const shop_domain = req.query.shop_domain || req.tenant?.shopDomain || req.tenant?.id;
+    const { limit = 10, page = 1 } = req.query;
+    
+    if (!shop_domain) {
+      console.log('Missing shop_domain');
+      return res.status(400).json({ error: 'shop_domain is required' });
+    }
+
+    // Calculate offset for pagination
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    console.log('Pagination:', { page, limit, offset });
+
+    // Get orders with basic info
+    const { data: orders, error: ordersError, count } = await supabase
+      .from('orders')
+      .select('*', { count: 'exact' })
+      .eq('shop_domain', shop_domain)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (ordersError) {
+      console.error('Error in orders query:', ordersError);
+      return res.status(500).json({ 
+        error: 'Failed to fetch orders',
+        details: ordersError.message
+      });
+    }
+
+    // Get customer information for these orders
+    const customerIds = [...new Set(orders?.filter(order => order.customer_id).map(order => order.customer_id))];
+    
+    const { data: customers, error: customersError } = await supabase
+      .from('customers')
+      .select('customer_id, email, first_name, last_name')
+      .eq('shop_domain', shop_domain)
+      .in('customer_id', customerIds);
+
+    if (customersError) {
+      console.error('Error fetching customers:', customersError);
+    }
+
+    // Create a map of customer details
+    const customerMap = {};
+    customers?.forEach(customer => {
+      customerMap[customer.customer_id] = customer;
+    });
+
+    // Format orders for response
+    const formattedOrders = orders.map(order => ({
+      id: order.order_id,
+      orderNumber: order.order_number,
+      createdAt: order.created_at,
+      customer: order.customer_id ? {
+        firstName: customerMap[order.customer_id]?.first_name || '',
+        lastName: customerMap[order.customer_id]?.last_name || '',
+        email: customerMap[order.customer_id]?.email || ''
+      } : null,
+      totalPrice: parseFloat(order.total_price || 0),
+      financialStatus: order.financial_status || 'pending'
+    }));
+
+    return res.json({
+      orders: formattedOrders,
+      total: count,
+      page: parseInt(page),
+      limit: parseInt(limit)
+    });
+  } catch (error) {
+    console.error('Orders fetch error:', error);
+    return res.status(500).json({ error: 'Failed to fetch orders' });
+  }
+}
+
+export async function getProductAnalytics(req, res) {
+  try {
+    const shop_domain = req.query.shop_domain || req.tenant?.shopDomain || req.tenant?.id;
+    
+    if (!shop_domain) {
+      return res.status(400).json({ error: 'shop_domain is required' });
+    }
+
+    // Get products with their status
+    const { data: products, error: productsError } = await supabase
+      .from('products')
+      .select('*')
+      .eq('shop_domain', shop_domain);
+
+    if (productsError) {
+      console.error('Error fetching products:', productsError);
+      return res.status(500).json({ error: 'Failed to fetch products' });
+    }
+
+    // Calculate basic stats
+    const stats = {
+      totalProducts: products?.length || 0,
+      availableProducts: products?.filter(p => p.status === 'active').length || 0,
+      outOfStockProducts: products?.filter(p => p.status !== 'active').length || 0
+    };
+
+    return res.json(stats);
+  } catch (error) {
+    console.error('Error in getProductAnalytics:', error);
+    return res.status(500).json({ 
+      error: 'Internal server error',
+      details: error.message 
+    });
+  }
+}
